@@ -171,10 +171,24 @@ def retrieve(s: State):
     # Configuration is validated before any provider call: a misconfiguration costs nothing (fails closed, 503).
     hybrid = data_mode() == "hybrid"
     rpc = hybrid_rpc() if hybrid else retrieval_rpc()
+    from scripts.personal_db import ingest_db_backend
+    personal = ingest_db_backend() == "postgres"   # 9-A 보충: 개인 DB 계정 + DB_SCHEMA (RAG_DB_BACKEND)
+    if personal and (hybrid or rpc != "poc_match_chunks"):
+        raise ValueError("RAG_DB_BACKEND=postgres supports RAG_DATA_MODE=legacy with RETRIEVAL_RPC=poc_match_chunks only")
     sent = {}
     embedder = OpenAIEmbeddings(model="text-embedding-3-small", request_timeout=LIVE_TIMEOUT_EMBED_S, max_retries=0,
                                 check_embedding_ctx_length=False,
                                 http_client=counted_client(sent, "embedding", LIVE_TIMEOUT_EMBED_S))
+    if personal:
+        from scripts.personal_db import connect_store
+        store = connect_store()          # 계정/Schema/테이블 확인 후 연결 (불일치면 예외 → 503, 임베딩 전)
+        try:
+            vector = embedder.embed_query(s["question"])
+            rows = store.match(vector, 4)
+        finally:
+            store.close()
+        return {"evidence": rows, "usage": {"embedding_calls": 1, "llm_calls": 0, "http_requests": dict(sent),
+                                            "retrieval": {"backend": "postgres", "schema": store.schema}}}
     db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"],
                        options=SyncClientOptions(postgrest_client_retry=False, postgrest_client_timeout=LIVE_TIMEOUT_DB_S,
                                                  httpx_client=counted_client(sent, "db", LIVE_TIMEOUT_DB_S)))

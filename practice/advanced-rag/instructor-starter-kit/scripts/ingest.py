@@ -2,7 +2,12 @@
 
 Order (enforced; nothing external happens before step 9):
  1 validate file  2 sha256  3 parse all pages  4 page quality  5 parser choice/fallback
- 6 final gate  7 chunk  8 chunk quality  9 embed  10 Supabase upsert  11 report
+ 6 final gate  7 chunk  8 chunk quality  9 embed  10 DB upsert  11 report
+
+DB (9-A 보충): 개인 DB 계정(psycopg)으로 {DB_SCHEMA}.poc_chunks에 INSERT ... ON CONFLICT.
+  .env의 DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD/DB_SSLMODE/DB_SCHEMA를 사용하고, SUPABASE_URL이 비어
+  있으면 자동 선택된다(RAG_DB_BACKEND=postgres|supabase로 명시 가능). 계정/Schema가 다르면 임베딩 전에
+  중단(종료 코드 2). 기존 Supabase REST(service_role)는 독립 프로젝트에서 강사 승인 시에만 사용한다.
 
 Parsers: AUTO = pypdf, then pypdfium2 if pypdf is not PASS.
 WARN blocks unless --allow-warn; FAIL always blocks (no flag overrides it).
@@ -39,6 +44,7 @@ from scripts.pdf_engine import validate_pdf as _engine_validate_pdf  # noqa: E40
 from scripts.pdf_parsers import STRATEGIES  # noqa: E402
 from scripts.pdf_quality import FAIL, PASS, WARN, Thresholds  # noqa: E402,F401
 from scripts.safe_output import UnsafeOutputPath, atomic_write_text, check_output_path  # noqa: E402
+from scripts.personal_db import PersonalDbError, connect_store, ingest_db_backend  # noqa: E402
 
 def validate_pdf(path: Path) -> bytes:
     return _engine_validate_pdf(path, MAX_PDF_BYTES)
@@ -149,11 +155,26 @@ def run(pdf: Path, *, approved: bool, dry_run: bool = False, strategy: str = "au
         dim = embedding_dim if embedding_dim is not None else EMBEDDING_DIM
     else:
         model, dim = embedder_factory(), embedding_dim
+    closer = None
     if db_factory is default_db:
-        db = default_db(client=http_client(db_counter, http_transport))
-        rep.db_http_requests = 0
+        try:
+            backend = ingest_db_backend()
+        except PersonalDbError as exc:
+            return _db_setup_failed(rep, str(exc))
+        if backend == "postgres":
+            # 9-A 보충: 개인 DB 계정 + DB_SCHEMA. 계정/Schema 확인을 임베딩(비용) 전에 끝낸다.
+            try:
+                pg = connect_store()
+            except PersonalDbError as exc:
+                return _db_setup_failed(rep, str(exc))
+            store, closer = pg.store, pg.close
+        else:  # 기존 Supabase REST: 독립 프로젝트에서 강사 승인 시에만 사용
+            db = default_db(client=http_client(db_counter, http_transport))
+            rep.db_http_requests = 0
+            store = lambda batch: db.table("poc_chunks").upsert(batch).execute()  # noqa: E731
     else:
         db = db_factory()
+        store = lambda batch: db.table("poc_chunks").upsert(batch).execute()  # noqa: E731
 
     def counts():
         if rep.embedding_http_requests is not None:
@@ -161,15 +182,26 @@ def run(pdf: Path, *, approved: bool, dry_run: bool = False, strategy: str = "au
         if rep.db_http_requests is not None:
             rep.db_http_requests = db_counter.requests
 
-    code = embed_and_store(rows, model.embed_documents,                     # 9-10
-                           lambda batch: db.table("poc_chunks").upsert(batch).execute(),
-                           dim=dim, progress=rep, batch=BATCH, on_error=counts)
+    try:
+        code = embed_and_store(rows, model.embed_documents, store,          # 9-10
+                               dim=dim, progress=rep, batch=BATCH, on_error=counts)
+    finally:
+        if closer is not None:
+            closer()
     if code:
         return code, rep
     counts()
     rep.stage = "done"
     rep.message = f"Loaded {len(rows)} chunks; sha256={rep.sha256}"
     return 0, rep
+
+
+def _db_setup_failed(rep: RunReport, reason: str) -> tuple[int, RunReport]:
+    """DB 설정·연결·계정 확인 실패: 임베딩 호출과 DB 쓰기 없이 종료(코드 2)."""
+    rep.stage, rep.status = "db_check", FAIL
+    rep.error = {"kind": "DB_SETUP", "type": None, "status_code": None, "code": None}
+    rep.message = f"DB_SETUP_FAILED: {reason}; no embedding call, no database write"
+    return 2, rep
 
 
 _page_summary = page_summary  # kept for compatibility
